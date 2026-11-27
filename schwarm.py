@@ -491,6 +491,9 @@ CREATE TABLE IF NOT EXISTS nodata (
 CREATE TABLE IF NOT EXISTS lauf (
   schluessel TEXT PRIMARY KEY, wert TEXT
 );
+CREATE TABLE IF NOT EXISTS zulauf_luecken (
+  id INTEGER PRIMARY KEY AUTOINCREMENT, von TEXT, bis TEXT, minuten REAL, tag TEXT
+);
 CREATE INDEX IF NOT EXISTS idx_coins_tag ON coins(tag);
 CREATE INDEX IF NOT EXISTS idx_faellig ON faellig(erledigt, faellig_um);
 """
@@ -522,6 +525,33 @@ class Ablage:
         self.db.close()
 
     # --- Lauf-Metadaten ---------------------------------------------------
+    def zulauf_merken(self, zustand: str, seit: str) -> None:
+        self.db.execute("INSERT OR REPLACE INTO lauf VALUES ('zulauf_zustand', ?)",
+                        (zustand,))
+        self.db.execute("INSERT OR REPLACE INTO lauf VALUES ('zulauf_seit', ?)",
+                        (seit,))
+        self.db.commit()
+
+    def zulauf_zustand(self) -> tuple[str, Optional[str]]:
+        z = self.db.execute(
+            "SELECT wert FROM lauf WHERE schluessel='zulauf_zustand'").fetchone()
+        t = self.db.execute(
+            "SELECT wert FROM lauf WHERE schluessel='zulauf_seit'").fetchone()
+        return (z["wert"] if z else "unbekannt"), (t["wert"] if t else None)
+
+    def zulauf_luecke(self, von: str, bis: str) -> None:
+        """Haelt eine abgeschlossene Unterbrechung fest — als Tatsache, die
+        spaeter bei der Beurteilung eines Messtags sichtbar ist."""
+        try:
+            minuten = (datetime.fromisoformat(bis)
+                       - datetime.fromisoformat(von)).total_seconds() / 60.0
+        except ValueError:
+            return
+        self.db.execute(
+            "INSERT INTO zulauf_luecken (von, bis, minuten, tag) VALUES (?,?,?,?)",
+            (von, bis, round(minuten, 1), von[:10]))
+        self.db.commit()
+
     def lauf_pruefen(self, cfg: Config) -> None:
         """
         Merkt sich den Fingerabdruck der Konfiguration. Wurde an den Zahlen
@@ -803,14 +833,36 @@ class Schwarm:
         else:
             await self._zulauf_poll()
 
+    def _zulauf_weg(self) -> None:
+        if getattr(self, "_weg_seit", None) is None:
+            self._weg_seit = jetzt_iso()
+            self.ablage.zulauf_merken("getrennt", self._weg_seit)
+
+    def _zulauf_da(self) -> None:
+        nun = jetzt_iso()
+        seit = getattr(self, "_weg_seit", None)
+        if seit is None:
+            # Nach einem Neustart steht der letzte Zustand nur in der Ablage.
+            zustand, gespeichert = self.ablage.zulauf_zustand()
+            if zustand == "getrennt":
+                seit = gespeichert
+        if seit:
+            self.ablage.zulauf_luecke(seit, nun)
+            LOG.info("Zulauf wieder da, Unterbrechung seit %s", seit)
+        self._weg_seit = None
+        self.ablage.zulauf_merken("verbunden", nun)
+
     async def _zulauf_ws(self) -> None:
         import websockets
 
+        wartezeit = 10
         while self.laeuft:
             try:
                 async with websockets.connect(self.cfg.feed_ws_url) as ws:
                     await ws.send(json.dumps({"method": "subscribeNewToken"}))
                     LOG.info("Zulauf verbunden: %s", self.cfg.feed_ws_url)
+                    self._zulauf_da()
+                    wartezeit = 10
                     async for roh in ws:
                         try:
                             nachricht = json.loads(roh)
@@ -818,9 +870,11 @@ class Schwarm:
                             continue
                         await self._neuer_mint(nachricht)
             except (OSError, websockets.exceptions.WebSocketException) as fehler:
-                LOG.warning("Zulauf abgerissen (%s), neuer Versuch in 10 s",
-                            type(fehler).__name__)
-                await asyncio.sleep(10)
+                self._zulauf_weg()
+                LOG.warning("Zulauf abgerissen (%s), neuer Versuch in %d s",
+                            type(fehler).__name__, wartezeit)
+                await asyncio.sleep(wartezeit)
+                wartezeit = min(wartezeit * 2, 300)
 
     async def _zulauf_poll(self) -> None:
         while self.laeuft:
@@ -1198,6 +1252,14 @@ def status(cfg: Config) -> str:
                    f"in der letzten Stunde ({teile})")
     else:
         aus.append(f"{'Ausfaelle':12} {0:>5} in der letzten Stunde")
+
+    zl = zulauf_lage(db, jetzt, heute)
+    if zl["weg_min"] is not None:
+        aus.append(f"{'Zulauf':12} {'WEG':>5} seit {zl['weg_min']:.0f} Minuten"
+                   f"   <-- KEINE NEUEN COINS")
+    else:
+        aus.append(f"{'Zulauf':12} {zl['zustand']:>5}")
+    aus.append(f"{'Luecke':12} {zl['luecke_heute']:>5.0f} Minuten ohne Zulauf heute")
     aus.append("")
 
     d = ablage.depot_stand()
@@ -1281,6 +1343,39 @@ def _bars_svg(werte: list[tuple[str, Optional[float]]], hoehe: int = 64) -> str:
     return "".join(teile)
 
 
+def zulauf_lage(db: sqlite3.Connection, jetzt: datetime,
+                heute: str) -> dict[str, Any]:
+    """
+    Wie steht es um den Datenstrom? Eine stille Unterbrechung ist die
+    gefaehrlichste Stoerung ueberhaupt: die Nachmessungen laufen weiter,
+    die Seite sieht gesund aus, und trotzdem fehlen Stunden an Zulauf.
+    Deshalb wird sie gezaehlt und angezeigt, nicht nur ins Log geschrieben.
+    """
+    z = db.execute(
+        "SELECT wert FROM lauf WHERE schluessel='zulauf_zustand'").fetchone()
+    t = db.execute(
+        "SELECT wert FROM lauf WHERE schluessel='zulauf_seit'").fetchone()
+    zustand = z["wert"] if z else "unbekannt"
+    seit = t["wert"] if t else None
+
+    weg_min = None
+    offen_heute = 0.0
+    if zustand == "getrennt" and seit:
+        try:
+            ab = datetime.fromisoformat(seit)
+        except ValueError:
+            ab = None
+        if ab is not None:
+            weg_min = (jetzt - ab).total_seconds() / 60.0
+            tagesanfang = jetzt.replace(hour=0, minute=0, second=0, microsecond=0)
+            offen_heute = max(0.0, (jetzt - max(ab, tagesanfang)).total_seconds() / 60.0)
+
+    zu = db.execute("SELECT COALESCE(SUM(minuten),0) AS m FROM zulauf_luecken "
+                    "WHERE tag=?", (heute,)).fetchone()["m"]
+    return {"zustand": zustand, "seit": seit, "weg_min": weg_min,
+            "luecke_heute": float(zu or 0.0) + offen_heute}
+
+
 def seite(cfg: Config) -> str:
     """Baut die ganze Seite als HTML-Zeichenkette."""
     ablage = Ablage(cfg.db_pfad)
@@ -1310,6 +1405,7 @@ def seite(cfg: Config) -> str:
                       (vor1h,)).fetchone()["n"]
     beginn = db.execute(
         "SELECT wert FROM lauf WHERE schluessel='beginn'").fetchone()
+    zl = zulauf_lage(db, jetzt, heute)
 
     # --- Je Gate ueber alle Tage ----------------------------------------
     tage = [r["tag"] for r in db.execute(
@@ -1364,6 +1460,12 @@ def seite(cfg: Config) -> str:
              if still_min is not None else "Noch keine Auswertung.")
           + " Die Zahlen unten sind alt.</div>")
 
+    if zl["weg_min"] is not None and zl["weg_min"] >= 10:
+        a("<div class='karte warn'><b>Zulauf unterbrochen.</b> Seit "
+          f"{zl['weg_min']:.0f} Minuten kommen keine neuen Coins an. "
+          "Die Nachmessungen laufen weiter — es fehlt der Nachschub, "
+          "nicht die Messung.</div>")
+
     a("<h2>Zulauf</h2><div class='karte'>")
     for name, (nn, gg) in (("Heute", (n_heute, go_heute)),
                            ("Gestern", (n_gestern, go_gestern))):
@@ -1374,6 +1476,12 @@ def seite(cfg: Config) -> str:
       f"<span class='zahl'>{offen_mess}</span></div>")
     a(f"<div class='reihe'><span>Ausfälle letzte Stunde</span>"
       f"<span class='zahl'>{ausf}</span></div>")
+    zustand_text = ("unterbrochen seit %.0f Minuten" % zl["weg_min"]
+                    if zl["weg_min"] is not None else zl["zustand"])
+    a(f"<div class='reihe'><span>Datenstrom</span>"
+      f"<span class='zahl'>{zustand_text}</span></div>")
+    a(f"<div class='reihe'><span>Lücke heute</span>"
+      f"<span class='zahl'>{zl['luecke_heute']:.0f} Minuten ohne Zulauf</span></div>")
     a("</div>")
 
     a("<h2>Entscheidung je Gate</h2>")
