@@ -1260,6 +1260,12 @@ def status(cfg: Config) -> str:
     else:
         aus.append(f"{'Zulauf':12} {zl['zustand']:>5}")
     aus.append(f"{'Luecke':12} {zl['luecke_heute']:>5.0f} Minuten ohne Zulauf heute")
+    wz = wallets_zahl()
+    if wz == 0:
+        aus.append(f"{'WHALE':12} {'AUS':>5} wallets.txt ohne Eintrag — "
+                   f"das Gate misst nichts")
+    else:
+        aus.append(f"{'WHALE':12} {wz:>5} Adressen in wallets.txt")
     aus.append("")
 
     d = ablage.depot_stand()
@@ -1341,6 +1347,19 @@ def _bars_svg(werte: list[tuple[str, Optional[float]]], hoehe: int = 64) -> str:
                      f'height="{max(h,0.6):.2f}" fill="{farbe}"/>')
     teile.append("</svg>")
     return "".join(teile)
+
+
+def wallets_zahl() -> int:
+    """Wie viele echte Adressen stehen in wallets.txt? Null heisst: das
+    WHALE-Gate misst gegen nichts und wird nie ein Ergebnis liefern."""
+    p = bei_skript("wallets.txt")
+    if not p.exists():
+        return 0
+    try:
+        zeilen = p.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return 0
+    return sum(1 for z in zeilen if z.strip() and not z.lstrip().startswith("#"))
 
 
 def zulauf_lage(db: sqlite3.Connection, jetzt: datetime,
@@ -1483,6 +1502,12 @@ def seite(cfg: Config) -> str:
     a(f"<div class='reihe'><span>Lücke heute</span>"
       f"<span class='zahl'>{zl['luecke_heute']:.0f} Minuten ohne Zulauf</span></div>")
     a("</div>")
+
+    if wallets_zahl() == 0:
+        a("<div class='karte warn'><b>WHALE misst nichts.</b> In wallets.txt "
+          "steht keine einzige Adresse. Das Gate bleibt alle 30 Tage "
+          "„nicht auswertbar\u201c — nicht aus Datenmangel, sondern weil "
+          "die Liste leer ist.</div>")
 
     a("<h2>Entscheidung je Gate</h2>")
     if not tage:
