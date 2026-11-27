@@ -23,6 +23,7 @@ Start:
     python3 schwarm.py selftest     # prueft die Rechnungen, braucht kein Netz
     python3 schwarm.py lauf         # Dauerbetrieb
     python3 schwarm.py status       # ein Blick: laeuft es, kommen Daten an
+    python3 schwarm.py seite        # schreibt web/index.html fuer den Webserver
     python3 schwarm.py bericht      # Tagesauswertung auf die Konsole
 
 Vor dem ersten Dauerlauf: die Endpunkte in config.json pruefen. Siehe LIESMICH.md.
@@ -1213,6 +1214,226 @@ def status(cfg: Config) -> str:
     return "\n".join(aus)
 
 
+# ---------------------------------------------------------------------------
+# 7b. Seite — eine statische HTML-Datei aus der Datenbank
+# ---------------------------------------------------------------------------
+# Kein Webserver, kein Port, kein Prozess, der abstuerzen kann. Ein Timer ruft
+# das hier alle paar Minuten auf, Caddy liefert die Datei aus. Faellt die
+# Erzeugung aus, steht die letzte Fassung da — mit sichtbarem Zeitstempel.
+
+STIL = """
+*{box-sizing:border-box}
+body{margin:0;padding:28px 20px 60px;background:#0f1115;color:#e6e8ec;
+ font:15px/1.55 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif}
+.w{max-width:860px;margin:0 auto}
+h1{font-size:21px;margin:0 0 2px;font-weight:600}
+h2{font-size:15px;margin:34px 0 10px;font-weight:600;color:#aab0bb;
+ text-transform:uppercase;letter-spacing:.06em}
+.sub{color:#7d8591;font-size:13px;margin:0 0 22px}
+.karte{background:#171a21;border:1px solid #242934;border-radius:10px;
+ padding:14px 16px;margin-bottom:10px}
+.reihe{display:flex;justify-content:space-between;gap:14px;padding:5px 0}
+.reihe span:first-child{color:#9aa2ae}
+.zahl{font-variant-numeric:tabular-nums;font-weight:600}
+.gut{color:#5ec27a}.schlecht{color:#e06a63}.neutral{color:#c9a227}
+.warn{background:#2a1d1d;border-color:#5c2b28;color:#f0b4b0}
+.gate{margin-bottom:18px}
+.gname{display:flex;justify-content:space-between;font-size:14px;margin-bottom:5px}
+.gname b{font-weight:600}
+.bar{position:relative;height:16px;background:#242934;border-radius:4px;overflow:hidden}
+.bar i{display:block;height:100%;background:#3d6b8a}
+.bar i.ja{background:#2f7d4f}
+.ziel{position:absolute;top:-3px;bottom:-3px;width:2px;background:#c9a227}
+.mini{color:#7d8591;font-size:12px;margin-top:4px}
+table{width:100%;border-collapse:collapse;font-size:13px}
+th,td{text-align:right;padding:5px 6px;border-bottom:1px solid #242934}
+th:first-child,td:first-child{text-align:left}
+th{color:#7d8591;font-weight:500}
+.fuss{color:#5f6773;font-size:12px;margin-top:34px;line-height:1.7}
+svg{display:block;width:100%;height:auto}
+"""
+
+
+def _bars_svg(werte: list[tuple[str, Optional[float]]], hoehe: int = 64) -> str:
+    """Kleine Balken ueber und unter der Null. Werte: (Tag, diff_pp|None)."""
+    if not werte:
+        return '<div class="mini">noch keine Tage</div>'
+    gross = max((abs(w) for _, w in werte if w is not None), default=1.0) or 1.0
+    breite, n = 100.0, len(werte)
+    bw = breite / max(n, 1) * 0.68
+    mitte = hoehe / 2
+    teile = [f'<svg viewBox="0 0 {breite} {hoehe}" preserveAspectRatio="none" '
+             f'role="img" aria-label="taegliche Differenz in Prozentpunkten">']
+    teile.append(f'<line x1="0" y1="{mitte}" x2="{breite}" y2="{mitte}" '
+                 f'stroke="#3a404d" stroke-width="0.4"/>')
+    for i, (_, w) in enumerate(werte):
+        x = (i + 0.5) * breite / n - bw / 2
+        if w is None:
+            teile.append(f'<rect x="{x:.2f}" y="{mitte-1:.2f}" width="{bw:.2f}" '
+                         f'height="2" fill="#3a404d"/>')
+            continue
+        h = abs(w) / gross * (mitte - 3)
+        y = mitte - h if w > 0 else mitte
+        farbe = "#2f7d4f" if w > 0 else "#9e4a44"
+        teile.append(f'<rect x="{x:.2f}" y="{y:.2f}" width="{bw:.2f}" '
+                     f'height="{max(h,0.6):.2f}" fill="{farbe}"/>')
+    teile.append("</svg>")
+    return "".join(teile)
+
+
+def seite(cfg: Config) -> str:
+    """Baut die ganze Seite als HTML-Zeichenkette."""
+    ablage = Ablage(cfg.db_pfad)
+    db = ablage.db
+    jetzt = datetime.now(timezone.utc)
+    heute = jetzt.date().isoformat()
+    gestern = (jetzt.date() - timedelta(days=1)).isoformat()
+
+    # --- Gesundheit ------------------------------------------------------
+    letzte = db.execute("SELECT MAX(zeit) AS z FROM coins").fetchone()["z"]
+    still_min = None
+    if letzte:
+        still_min = (jetzt - datetime.fromisoformat(letzte)).total_seconds() / 60.0
+    lebt = still_min is not None and still_min < 15
+
+    def zaehl(tag: str) -> tuple[int, int]:
+        r = db.execute("SELECT COUNT(*) AS n, SUM(guard='GO') AS go FROM coins "
+                       "WHERE tag=?", (tag,)).fetchone()
+        return int(r["n"] or 0), int(r["go"] or 0)
+
+    n_heute, go_heute = zaehl(heute)
+    n_gestern, go_gestern = zaehl(gestern)
+    offen_mess = db.execute(
+        "SELECT COUNT(*) AS n FROM faellig WHERE erledigt=0").fetchone()["n"]
+    vor1h = (jetzt - timedelta(hours=1)).isoformat()
+    ausf = db.execute("SELECT COUNT(*) AS n FROM nodata WHERE zeit>?",
+                      (vor1h,)).fetchone()["n"]
+    beginn = db.execute(
+        "SELECT wert FROM lauf WHERE schluessel='beginn'").fetchone()
+
+    # --- Je Gate ueber alle Tage ----------------------------------------
+    tage = [r["tag"] for r in db.execute(
+        "SELECT DISTINCT tag FROM ergebnis ORDER BY tag").fetchall()]
+    je_tag: dict[str, list[dict[str, Any]]] = {}
+    med_alle: list[tuple[str, Optional[float]]] = []
+    for tag in tage:
+        alle = ablage.tag_zeilen(tag)
+        gueltig = [z for z in alle
+                   if (z.get("verspaetung_min") or 0.0) <= cfg.verspaetung_tolerant_min]
+        je_tag[tag] = gueltig
+        werte = [z["aenderung_pct"] for z in gueltig
+                 if z.get("aenderung_pct") is not None]
+        med_alle.append((tag, statistics.median(werte) if werte else None))
+
+    gate_zeilen = []
+    for gate, schwelle, pruef in GATES:
+        verlauf: list[tuple[str, Optional[float]]] = []
+        positiv = gueltige = 0
+        for tag in tage:
+            e = gate_tag_auswerten(je_tag[tag], gate, schwelle,
+                                   lambda z, p=pruef: p(z, cfg), cfg)
+            if e["positiv"] == "ungueltig":
+                verlauf.append((tag, None))
+                continue
+            gueltige += 1
+            positiv += 1 if e["positiv"] == "ja" else 0
+            verlauf.append((tag, e["diff_pp"]))
+        gate_zeilen.append({"gate": gate, "schwelle": schwelle, "positiv": positiv,
+                            "gueltige": gueltige, "verlauf": verlauf})
+
+    # --- Papierdepot -----------------------------------------------------
+    d = ablage.depot_stand()
+    ablage.schliessen()
+
+    # --- Bauen -----------------------------------------------------------
+    t: list[str] = []
+    a = t.append
+    a("<!DOCTYPE html><html lang='de'><head><meta charset='utf-8'>")
+    a("<meta name='viewport' content='width=device-width,initial-scale=1'>")
+    a("<meta http-equiv='refresh' content='300'>")
+    a("<title>Schwarm — Messlauf</title>")
+    a(f"<style>{STIL}</style></head><body><div class='w'>")
+
+    a("<h1>Schwarm — Messlauf pump.fun</h1>")
+    a(f"<p class='sub'>Stand {jetzt.strftime('%d.%m.%Y %H:%M')} UTC"
+      + (f" &middot; Lauf seit {beginn['wert']}" if beginn else "") + "</p>")
+
+    if not lebt:
+        a("<div class='karte warn'><b>Der Prozess meldet sich nicht.</b> "
+          + (f"Letzte Auswertung vor {still_min:.0f} Minuten."
+             if still_min is not None else "Noch keine Auswertung.")
+          + " Die Zahlen unten sind alt.</div>")
+
+    a("<h2>Zulauf</h2><div class='karte'>")
+    for name, (nn, gg) in (("Heute", (n_heute, go_heute)),
+                           ("Gestern", (n_gestern, go_gestern))):
+        q = f" ({gg / nn * 100:.0f} %)" if nn else ""
+        a(f"<div class='reihe'><span>{name}</span><span class='zahl'>"
+          f"{nn} geprüft &middot; {gg} durch GUARD{q}</span></div>")
+    a(f"<div class='reihe'><span>Nachmessungen ausstehend</span>"
+      f"<span class='zahl'>{offen_mess}</span></div>")
+    a(f"<div class='reihe'><span>Ausfälle letzte Stunde</span>"
+      f"<span class='zahl'>{ausf}</span></div>")
+    a("</div>")
+
+    a("<h2>Entscheidung je Gate</h2>")
+    if not tage:
+        a("<div class='karte'>Noch keine abgeschlossene Nachmessung. "
+          "Die erste ist 24 Stunden nach dem ersten geprüften Coin fällig.</div>")
+    for g in gate_zeilen:
+        ziel = cfg.positive_tage_fuer_ja
+        ges = cfg.tage_bis_entscheidung
+        anteil = g["positiv"] / ges * 100.0
+        klasse = "ja" if g["positiv"] >= ziel else ""
+        if g["gueltige"] == 0:
+            urteil = "<span class='mini'>nicht auswertbar</span>"
+        elif g["gueltige"] < ges:
+            urteil = (f"<span class='neutral'>{g['positiv']} von "
+                      f"{g['gueltige']} gültigen Tagen</span>")
+        elif g["positiv"] >= ziel:
+            urteil = "<span class='gut'>trennt — darf sperren</span>"
+        elif g["positiv"] <= cfg.positive_tage_fuer_nein:
+            urteil = "<span class='schlecht'>sortiert die besseren aus</span>"
+        else:
+            urteil = "<span class='neutral'>nichts gezeigt</span>"
+        a("<div class='karte gate'>")
+        a(f"<div class='gname'><b>{g['gate']} &middot; {g['schwelle']}</b>{urteil}</div>")
+        a(f"<div class='bar'><i class='{klasse}' style='width:{anteil:.1f}%'></i>"
+          f"<span class='ziel' style='left:{ziel / ges * 100:.1f}%'></span></div>")
+        a(f"<div class='mini'>{g['positiv']} positiv von {g['gueltige']} gültigen "
+          f"&middot; Marke bei {ziel} von {ges}</div>")
+        a(_bars_svg(g["verlauf"]))
+        a("<div class='mini'>tägliche Differenz in Prozentpunkten: "
+          "Durchgelassene minus Gesperrte</div>")
+        a("</div>")
+
+    a("<h2>Das Gelände</h2><div class='karte'>")
+    a("<div class='mini'>Median der 24-Stunden-Veränderung aller "
+      "GUARD-Durchläufer, je Tag. Tote Pools zählen als −100 %.</div>")
+    a(_bars_svg(med_alle, hoehe=56))
+    if med_alle and med_alle[-1][1] is not None:
+        a(f"<div class='reihe'><span>letzter Tag</span><span class='zahl'>"
+          f"{med_alle[-1][1]:+.1f} %</span></div>")
+    a("</div>")
+
+    a("<h2>Papierdepot</h2><div class='karte'>")
+    a(f"<div class='reihe'><span>offen</span><span class='zahl'>"
+      f"{int(d['n_offen'])} von {cfg.max_offen} &middot; "
+      f"{d['gebunden']:.2f} USD gebunden</span></div>")
+    kl = "gut" if d["realisiert"] > 0 else ("schlecht" if d["realisiert"] < 0 else "")
+    a(f"<div class='reihe'><span>realisiert</span><span class='zahl {kl}'>"
+      f"{d['realisiert']:+.2f} USD aus {int(d['n_zu'])} Trades</span></div>")
+    a("</div>")
+
+    a("<p class='fuss'>Phase 1: nur Papier, kein Wallet, keine Order. "
+      "GUARD sperrt, die übrigen Gates werden nur gemessen.<br>"
+      f"Ein Tag ist nur gültig, wenn auf beiden Seiten eines Gates mindestens "
+      f"{cfg.tag_min_je_gruppe} Coins stehen. Vorher ist nichts zu sehen, und das "
+      "ist richtig so.<br>"
+      "Seite erneuert sich alle fünf Minuten von selbst.</p>")
+    a("</div></body></html>")
+    return "".join(t)
+
 # --------------------------------------------------------------------------
 # 7. Selbsttest — braucht kein Netz
 # --------------------------------------------------------------------------
@@ -1361,6 +1582,17 @@ def main(argv: list[str]) -> int:
         return selftest()
 
     cfg = Config.laden("config.json")
+
+    if befehl == "seite":
+        ziel = Path(argv[2]) if len(argv) > 2 else bei_skript("web/index.html")
+        ziel.parent.mkdir(parents=True, exist_ok=True)
+        # Erst daneben schreiben, dann umbenennen: so sieht der Webserver
+        # nie eine halbe Datei.
+        vorlaeufig = ziel.with_suffix(ziel.suffix + ".neu")
+        vorlaeufig.write_text(seite(cfg), "utf-8")
+        vorlaeufig.replace(ziel)
+        print(f"geschrieben: {ziel}")
+        return 0
 
     if befehl == "status":
         print(status(cfg))

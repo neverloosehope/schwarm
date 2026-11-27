@@ -1,0 +1,42 @@
+# In /etc/caddy/Caddyfile einfuegen. Setzt einen DNS-A-Eintrag
+# schwarm.revolutzer.de -> 31.70.68.65 voraus; Caddy holt das
+# Zertifikat dann von selbst.
+
+schwarm.revolutzer.de {
+    header Cache-Control no-store
+
+    # Derselbe Schutz wie das bestehende Dashboard.
+    forward_auth 127.0.0.1:8080 {
+        uri /dashboard
+    }
+
+    root * /opt/schwarm/web
+    file_server
+}
+
+# ---------------------------------------------------------------------------
+# Falls der Anmelde-Cookie nur fuer revolutzer.de gilt und nicht fuer die
+# Unterdomain, laedt die Seite in einer Schleife oder bleibt gesperrt.
+# Dann entweder den Cookie auf .revolutzer.de ausweiten — oder diesen Block
+# statt des obigen nehmen, mit einem eigenen Passwort:
+#
+#   caddy hash-password        <- einmal ausfuehren, Hash einsetzen
+#
+# schwarm.revolutzer.de {
+#     header Cache-Control no-store
+#     basic_auth {
+#         lutz $2a$14$HIER_DEN_HASH_EINSETZEN
+#     }
+#     root * /opt/schwarm/web
+#     file_server
+# }
+#
+# Dritter Weg, ganz ohne DNS und ohne neues Zertifikat: die Seite unter
+# revolutzer.de/schwarm haengen. Dort gilt dein bestehender Cookie sicher.
+# Innerhalb des vorhandenen revolutzer.de-Blocks:
+#
+#     handle_path /schwarm* {
+#         root * /opt/schwarm/web
+#         file_server
+#     }
+# ---------------------------------------------------------------------------
