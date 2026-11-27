@@ -1,0 +1,25 @@
+[Unit]
+Description=Schwarm — Messlauf fuer pump.fun-Starts (nur Papier)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=schwarm
+WorkingDirectory=/opt/schwarm
+ExecStart=/opt/schwarm/.venv/bin/python /opt/schwarm/schwarm.py lauf
+Restart=always
+RestartSec=10
+StandardOutput=append:/opt/schwarm/schwarm.log
+StandardError=append:/opt/schwarm/schwarm.log
+
+# Der Prozess braucht kein Wallet und keine Schluessel. Er darf nichts
+# ausserhalb seines eigenen Verzeichnisses schreiben.
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/opt/schwarm
+
+[Install]
+WantedBy=multi-user.target

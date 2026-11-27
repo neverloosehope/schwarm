@@ -1,0 +1,16 @@
+# Laufende Einstellungen — niemals aus dem Repository ueberschreiben.
+# Ein Pull mitten im 30-Tage-Abschnitt wuerde sonst den Fingerabdruck
+# aendern und die Zaehlung zuruecksetzen.
+config.json
+wallets.txt
+
+# Messdaten und Protokolle gehoeren dem Server, nicht dem Repository
+schwarm.sqlite
+schwarm.sqlite-wal
+schwarm.sqlite-shm
+*.log
+
+# Python
+.venv/
+__pycache__/
+*.pyc

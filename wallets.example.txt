@@ -1,0 +1,10 @@
+# HERKUNFT: (hier die Regel eintragen, nach der diese Liste gefuellt wurde, plus Datum)
+# Beispiel: "Wallets, die zwischen 01.11. und 15.11.2026 bei mindestens 20 Starts
+#            in Block 0 bis 3 gekauft haben, ohne Ruecksicht auf das Ergebnis. 26.11.2026"
+#
+# Ohne diese erste Kommentarzeile wertet das Programm WHALE NICHT aus.
+# Das ist Absicht: eine Liste, von der niemand mehr weiss, wie sie entstanden ist,
+# misst nichts. Wallets aus vergangenen Gewinnern zu ernten waere eine Auswahl
+# nach dem Ergebnis und damit genau der Fehler, den die ganze Messung vermeidet.
+#
+# Eine Solana-Adresse je Zeile, darunter:

@@ -1,0 +1,44 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  launchd-Einheit für macOS. Die mitgelieferte schwarm.service ist für einen
+  Linux-Server; auf dem Mac gibt es kein systemd.
+
+  Einrichten:
+    cp de.lutz.schwarm.plist ~/Library/LaunchAgents/
+    launchctl load ~/Library/LaunchAgents/de.lutz.schwarm.plist
+  Anhalten:
+    launchctl unload ~/Library/LaunchAgents/de.lutz.schwarm.plist
+
+  BENUTZERNAME unten durch deinen ersetzen (echo $HOME zeigt den Pfad).
+-->
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>de.lutz.schwarm</string>
+
+  <key>ProgramArguments</key>
+  <array>
+    <string>/usr/bin/caffeinate</string>
+    <string>-is</string>
+    <string>/Users/BENUTZERNAME/Projects/schwarm/.venv/bin/python</string>
+    <string>/Users/BENUTZERNAME/Projects/schwarm/schwarm.py</string>
+    <string>lauf</string>
+  </array>
+
+  <key>WorkingDirectory</key>
+  <string>/Users/BENUTZERNAME/Projects/schwarm</string>
+
+  <!-- Startet beim Anmelden und nach jedem Absturz neu -->
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+  <key>ThrottleInterval</key>
+  <integer>30</integer>
+
+  <key>StandardOutPath</key>
+  <string>/Users/BENUTZERNAME/Projects/schwarm/schwarm.log</string>
+  <key>StandardErrorPath</key>
+  <string>/Users/BENUTZERNAME/Projects/schwarm/schwarm.log</string>
+</dict>
+</plist>
